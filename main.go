@@ -10,11 +10,15 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/ollama"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+
+	"github.com/tmc/langchaingo/embeddings"
+	"github.com/tmc/langchaingo/llms"
+	"github.com/tmc/langchaingo/llms/ollama"
+	"github.com/tmc/langchaingo/memory"
+	"github.com/tmc/langchaingo/vectorstores/redisvector"
 
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/option"
@@ -66,13 +70,22 @@ func fetchCalendarData(srv *calendar.Service, calendarID string) string {
 	return string(data)
 }
 
-func syncToMemory(ctx context.Context, calendarData string) {
+func syncToMemory(ctx context.Context, store *redisvector.Store, calendarData string) {
 	redisClient.Set(ctx, "all_events", calendarData, 0)
-	redisClient.Set(ctx, "latest_state", calendarData, 0) // For MongoDB persistence checks
+	redisClient.Set(ctx, "latest_state", calendarData, 0)
 	redisClient.Set(ctx, "current_page", 1, 0)
 
+	var events []MiniEvent
+	if err := json.Unmarshal([]byte(calendarData), &events); err == nil {
+		if err := indexEventsToVectorStore(ctx, store, events); err != nil {
+			log.Printf("[Error] Failed to index events into vector store: %v", err)
+		} else {
+			fmt.Println("[System] Indexed calendar events into semantic vector store.")
+		}
+	}
+
 	fmt.Println("[System] Synced entire Google Calendar to short-term memory.")
-	fmt.Println(getPageFromRedis(ctx, 1, 10)) // Print Page 1 on startup
+	fmt.Println(getPageFromRedis(ctx, 1, 10))
 }
 
 func compareWithPersistent(ctx context.Context) string {
@@ -165,6 +178,16 @@ func initRedis(ctx context.Context) {
 }
 
 func main() {
+	chatMemory := memory.NewConversationWindowBuffer(10)
+	embedLLM, err := ollama.New(ollama.WithModel("nomic-embed-text"))
+	if err != nil {
+		log.Fatalf("Error initializing embedding model: %v", err)
+	}
+	embedder, err := embeddings.NewEmbedder(embedLLM)
+	if err != nil {
+		log.Fatalf("Error creating embedder: %v", err)
+	}
+
 	logFile, err := os.OpenFile("agent.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	if err != nil {
 		fmt.Printf("Failed to open log file: %v\n", err)
@@ -190,6 +213,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error initializing LLM: %v\n", err)
 	}
+	vectorStore, err := initVectorStore(ctx, embedder)
+	if err != nil {
+		log.Fatalf("Error initializing Redis vector store: %v", err)
+	}
 
 	calendarService, err := calendar.NewService(ctx, option.WithCredentialsFile("credentials.json"))
 	if err != nil {
@@ -202,7 +229,7 @@ func main() {
 	}
 
 	calendarData := fetchCalendarData(calendarService, myCalendarEmail)
-	syncToMemory(ctx, calendarData)
+	syncToMemory(ctx, vectorStore, calendarData)
 
 	fmt.Println("\n=== RECONCILING STATES ===")
 	diff := compareWithPersistent(ctx)
@@ -221,13 +248,13 @@ func main() {
 		case "invalid":
 			fmt.Println("[Agent] I didn't quite catch that. Are you looking to modify your calendar, summarize it, or stop?")
 		case "modify":
-			handleModification(ctx, llm, scanner, prompt, calendarService, myCalendarEmail)
+			handleModification(ctx, llm, chatMemory, vectorStore, scanner, prompt, calendarService, myCalendarEmail)
 		case "summarize":
-			handleExplanation(ctx, llm, scanner, prompt)
+			handleExplanation(ctx, llm, chatMemory, vectorStore, scanner, prompt)
 		case "navigate":
 			handleNavigation(ctx, llm, prompt)
 		case "search":
-			handleSearch(ctx, llm, prompt)
+			handleSearch(ctx, vectorStore, prompt)
 		case "stop":
 			if handleStop(ctx) {
 				return

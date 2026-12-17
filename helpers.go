@@ -4,8 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"time"
+
+	"github.com/tmc/langchaingo/embeddings"
+	"github.com/tmc/langchaingo/llms"
+	"github.com/tmc/langchaingo/memory"
+	"github.com/tmc/langchaingo/prompts"
+	"github.com/tmc/langchaingo/schema"
+	"github.com/tmc/langchaingo/vectorstores/redisvector"
 )
 
 type ConflictResponse struct {
@@ -108,4 +116,87 @@ func validateAndFormatTime(timeStr string) (string, error) {
 	}
 
 	return "", fmt.Errorf("unrecognizable date format")
+}
+
+func resyncVectorStore(ctx context.Context, store *redisvector.Store, events []MiniEvent) {
+	iter := redisClient.Scan(ctx, 0, "doc:calendar_events_idx:*", 0).Iterator()
+	for iter.Next(ctx) {
+		redisClient.Del(ctx, iter.Val())
+	}
+
+	if err := indexEventsToVectorStore(ctx, store, events); err != nil {
+		log.Printf("[Error] Failed to re-sync vector store: %v", err)
+	}
+}
+
+func buildMessagesWithMemory(ctx context.Context, mem *memory.ConversationWindowBuffer, systemTemplate, calendarContext, userPrompt string) ([]llms.MessageContent, error) {
+	historyMsgs, err := mem.ChatHistory.Messages(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	promptTemplate := prompts.NewChatPromptTemplate([]prompts.MessageFormatter{
+		prompts.NewSystemMessagePromptTemplate(systemTemplate, []string{"calendar_context"}),
+		prompts.MessagesPlaceholder{VariableName: "history"},
+		prompts.NewHumanMessagePromptTemplate("{{.input}}", []string{"input"}),
+	})
+
+	chatMsgs, err := promptTemplate.FormatMessages(map[string]any{
+		"calendar_context": calendarContext,
+		"history":          historyMsgs,
+		"input":            userPrompt,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var messages []llms.MessageContent
+	for _, msg := range chatMsgs {
+		messages = append(messages, llms.TextParts(msg.GetType(), msg.GetContent()))
+	}
+	return messages, nil
+}
+
+func initVectorStore(ctx context.Context, embedder embeddings.Embedder) (*redisvector.Store, error) {
+	return redisvector.New(ctx,
+		redisvector.WithConnectionURL("redis://localhost:6379"),
+		redisvector.WithIndexName("calendar_events_idx", true),
+		redisvector.WithEmbedder(embedder),
+	)
+}
+
+func indexEventsToVectorStore(ctx context.Context, store *redisvector.Store, events []MiniEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	var docs []schema.Document
+	for _, ev := range events {
+		docs = append(docs, schema.Document{
+			PageContent: fmt.Sprintf("Event: %s | Date: %s", ev.Summary, ev.Date),
+			Metadata: map[string]any{
+				"id":      ev.ID,
+				"summary": ev.Summary,
+				"date":    ev.Date,
+			},
+		})
+	}
+	_, err := store.AddDocuments(ctx, docs)
+	return err
+}
+
+func getRelevantEvents(ctx context.Context, store *redisvector.Store, query string, topK int) (string, error) {
+	docs, err := store.SimilaritySearch(ctx, query, topK)
+	if err != nil {
+		return "", err
+	}
+
+	var sb strings.Builder
+	sb.WriteString("--- MOST RELEVANT CALENDAR EVENTS ---\n")
+	for _, doc := range docs {
+		id := doc.Metadata["id"]
+		summary := doc.Metadata["summary"]
+		date := doc.Metadata["date"]
+		sb.WriteString(fmt.Sprintf("- [ID: %s] %s at %s\n", id, summary, date))
+	}
+	return sb.String(), nil
 }
